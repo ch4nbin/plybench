@@ -1,0 +1,6 @@
+[
+  {"id": "white-back-rank", "fen": "6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1"},
+  {"id": "black-back-rank", "fen": "r5k1/8/8/8/8/8/5PPP/6K1 b - - 0 1"},
+  {"id": "promotion-mate", "fen": "k7/2P5/1K6/8/8/8/8/8 w - - 0 1"},
+  {"id": "queen-endgame", "fen": "7k/8/5KQ1/8/8/8/8/8 w - - 0 1"}
+]

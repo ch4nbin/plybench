@@ -1,6 +1,10 @@
 # PlyBench
 
-PlyBench is a chess benchmark for agents that decide how to spend a shared search budget. The current experiment compares two scripted policies on mate-in-one and mate-in-two puzzles.
+PlyBench is a chess benchmark for agents that decide how to spend a shared search budget. It compares scripted and language-model policies on mate-in-one and mate-in-two puzzles.
+
+![Replay of Qwen spending four checks on four mate-in-one puzzles. It checks the promotion puzzle once and the queen endgame three times, then solves one puzzle.](docs/media/plybench-replay.gif)
+
+*One local Qwen2.5 0.5B smoke test. The board shows each candidate move, then the grader’s verdicts on the final submissions.*
 
 ## Run locally
 

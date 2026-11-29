@@ -2,6 +2,7 @@ import unittest
 
 from plybench.budget_eval import run_trial
 from plybench.chess_eval import load_tasks, search_for_mate, verify_move
+from plybench.policy import Action
 
 
 ROOK_AND_PAWNS = "k7/2K4R/8/6p1/8/p7/8/8 w - - 0 1"
@@ -41,11 +42,13 @@ class MateTwoTests(unittest.TestCase):
         class TestPolicy:
             name = "test-policy"
 
-            def choose_puzzle(self, observation):
-                return observation.eligible[0].task_id
+            def choose_action(self, observation):
+                return Action("inspect" if observation.calls_left else "submit", "h7h3")
 
         tasks = [{"id": "rook-and-pawns", "fen": ROOK_AND_PAWNS}]
-        trial = run_trial(tasks, seed=42, budget=100, policy=TestPolicy(), mate_in=2)
+        trial = run_trial(tasks, seed=42, budget=1, policy=TestPolicy(), mate_in=2)
         self.assertEqual(trial["solved"], 1)
-        self.assertTrue(any(call["mate"] for call in trial["inspections"]))
+        check, = trial["episodes"][0]["inspections"]
+        self.assertIn("a8a7", check["legal_replies"])
+        self.assertEqual(check["grade"], "winning_candidate")
         self.assertEqual(trial["mate_in"], 2)

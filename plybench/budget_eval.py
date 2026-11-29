@@ -1,99 +1,88 @@
 import argparse
 import json
 import random
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TextIO
 
 import chess
 
-from .chess_eval import load_tasks, verify_move
+from .chess_eval import grade_trajectory, inspect_move, load_tasks, verify_move
 from .model_policy import ModelPolicy
-from .policy import Inspection, Observation, Policy, PuzzleObservation
+from .policy import Inspection, InvalidModelAction, Observation, Policy
 
 
-@dataclass
-class PuzzleSearch:
-    task_id: str
-    fen: str
-    untested: deque[str]
-    calls: int = 0
-    mate: str | None = None
+def run_episode(task: dict[str, str], budget: int, policy: Policy, mate_in: int, rng: random.Random) -> dict:
+    fen = task["fen"]
+    board = chess.Board(fen)
+    moves = sorted(move.uci() for move in board.legal_moves)
+    rng.shuffle(moves)
+    legal_moves = tuple(moves)
+    inspections: list[Inspection] = []
+    submission = None
+    final_fen = None
+    failure = None
 
+    while True:
+        observation = Observation(task["id"], fen, budget - len(inspections), mate_in,
+                                  legal_moves, tuple(inspections))
+        try:
+            action = policy.choose_action(observation)
+        except InvalidModelAction as error:
+            status = "invalid_action"
+            failure = str(error)
+            break
 
-def prepare_trial(tasks: list[dict[str, str]], seed: int) -> list[PuzzleSearch]:
-    rng = random.Random(seed)
-    puzzles = []
-    for task in tasks:
-        board = chess.Board(task["fen"])
-        moves = sorted(move.uci() for move in board.legal_moves)
-        rng.shuffle(moves)
-        puzzles.append(PuzzleSearch(task["id"], task["fen"], deque(moves)))
-    rng.shuffle(puzzles)
-    return puzzles
+        if action.kind == "submit":
+            submission = action.move
+            status, final_fen = verify_move(fen, submission, mate_in=mate_in)
+            break
+        if action.kind != "inspect":
+            status = "invalid_action"
+            failure = f"Unrecognized action: {action.kind}"
+            break
+        if not observation.calls_left:
+            status = "budget_exceeded"
+            failure = f"Requested an inspection of {action.move} with no calls left"
+            break
+
+        inspections.append(inspect_move(board, action.move))
+
+    # The policy never sees these labels or the verifier's answer during the episode.
+    return {
+        "task_id": task["id"],
+        "fen": fen,
+        "legal_moves": legal_moves,
+        "submission": submission,
+        "final_fen": final_fen,
+        "status": status,
+        "failure": failure,
+        **grade_trajectory(fen, inspections, mate_in, solved=status == "solved"),
+    }
 
 
 def run_trial(
     tasks: list[dict[str, str]], seed: int, budget: int, policy: Policy, *, mate_in: int = 1
 ) -> dict:
-    puzzles = prepare_trial(tasks, seed)
-    inspections: list[Inspection] = []
-    for call in range(budget):
-        # Every task is solvable, so a sole remaining candidate needs no check.
-        eligible = {
-            puzzle.task_id: puzzle for puzzle in puzzles
-            if puzzle.mate is None and len(puzzle.untested) > 1
-        }
-        if not eligible:
-            break
-        observation = Observation(
-            calls_left=budget - call,
-            mate_in=mate_in,
-            eligible=tuple(
-                PuzzleObservation(puzzle.task_id, puzzle.fen, tuple(puzzle.untested), puzzle.calls)
-                for puzzle in eligible.values()
-            ),
-            inspections=tuple(inspections),
-        )
-        task_id = policy.choose_puzzle(observation)
-        if not isinstance(task_id, str) or task_id not in eligible:
-            raise ValueError(f"Policy {policy.name} chose an ineligible puzzle: {task_id!r}")
-        puzzle = eligible[task_id]
-        move = puzzle.untested.popleft()
-        status, _ = verify_move(puzzle.fen, move, mate_in=mate_in)
-        puzzle.calls += 1
-        found_mate = status == "solved"
-        inspections.append(Inspection(task_id, move, found_mate))
-        if found_mate:
-            puzzle.mate = move
-
-    submissions = []
-    for puzzle in puzzles:
-        # Submit the first untested candidate when a mating move is still unknown.
-        move = puzzle.mate or puzzle.untested[0]
-        status, _ = verify_move(puzzle.fen, move, mate_in=mate_in)
-        submissions.append({
-            "task_id": puzzle.task_id,
-            "action": move,
-            "calls": puzzle.calls,
-            "status": status,
-        })
+    if budget < 0:
+        raise ValueError("The per-puzzle budget must be nonnegative")
+    ordered_tasks = list(tasks)
+    rng = random.Random(seed)
+    rng.shuffle(ordered_tasks)
+    episodes = [run_episode(task, budget, policy, mate_in, rng) for task in ordered_tasks]
     return {
+        "schema_version": 2,
         "seed": seed,
         "mate_in": mate_in,
-        "budget": budget,
+        "budget_per_puzzle": budget,
         "policy": policy.name,
-        "solved": sum(row["status"] == "solved" for row in submissions),
-        "calls_used": len(inspections),
-        "inspections": [
-            {"task_id": check.task_id, "action": check.move, "mate": check.mate}
-            for check in inspections
-        ],
-        "submissions": submissions,
+        "solved": sum(episode["status"] == "solved" for episode in episodes),
+        "calls_used": sum(len(episode["inspections"]) for episode in episodes),
+        "reward": round(sum(episode["reward"] for episode in episodes), 2),
+        "episodes": episodes,
     }
 
 
@@ -120,7 +109,7 @@ def main() -> None:
         "--endpoint", default="http://127.0.0.1:11434/v1/chat/completions",
         help="Chat completions URL for the model, defaulting to a local Ollama server.",
     )
-    parser.add_argument("--budgets", nargs="+", type=int, default=[4])
+    parser.add_argument("--budgets", nargs="+", type=int, default=[4], help="Inspection budgets per puzzle.")
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--trace", type=Path, help="Save one JSON record per trial and policy.")
@@ -141,18 +130,28 @@ def main() -> None:
         for budget in args.budgets:
             solved: Counter[str] = Counter()
             calls: Counter[str] = Counter()
+            repeats: Counter[str] = Counter()
+            invalid: Counter[str] = Counter()
+            rewards: Counter[str] = Counter()
             for seed in range(args.seed, args.seed + args.trials):
                 for model in models:
                     trial = run_trial(tasks, seed, budget, model, mate_in=args.mate_in)
                     solved[model.name] += trial["solved"]
                     calls[model.name] += trial["calls_used"]
+                    rewards[model.name] += trial["reward"]
+                    for episode in trial["episodes"]:
+                        grades = Counter(check["grade"] for check in episode["inspections"])
+                        repeats[model.name] += grades["repeat"]
+                        invalid[model.name] += grades["invalid"]
                     if output is not None:
                         output.write(json.dumps(trial) + "\n")
             for model in models:
                 rate = solved[model.name] / total_attempts
-                average_calls = calls[model.name] / args.trials
+                average_calls = calls[model.name] / total_attempts
                 print(f"Budget {budget} · {model.model}: {solved[model.name]}/{total_attempts} solved "
-                      f"({rate:.1%}), {average_calls:.2f} calls per trial")
+                      f"({rate:.1%}), {rewards[model.name] / total_attempts:.3f} mean reward, "
+                      f"{average_calls:.2f} checks per puzzle, "
+                      f"{repeats[model.name]} repeats, {invalid[model.name]} invalid checks")
 
 
 if __name__ == "__main__":

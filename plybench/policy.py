@@ -3,25 +3,31 @@ from typing import Protocol
 
 
 @dataclass(frozen=True)
-class PuzzleObservation:
-    task_id: str
-    fen: str
-    untested: tuple[str, ...]
-    calls: int
+class Action:
+    kind: str
+    move: str
+
+
+class InvalidModelAction(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
 class Inspection:
-    task_id: str
     move: str
-    mate: bool
+    status: str
+    position: str | None = None
+    in_check: bool | None = None
+    legal_replies: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class Observation:
+    task_id: str
+    fen: str
     calls_left: int
     mate_in: int
-    eligible: tuple[PuzzleObservation, ...]
+    legal_moves: tuple[str, ...]
     inspections: tuple[Inspection, ...]
 
 
@@ -29,4 +35,4 @@ class Policy(Protocol):
     @property
     def name(self) -> str: ...
 
-    def choose_puzzle(self, observation: Observation) -> str: ...
+    def choose_action(self, observation: Observation) -> Action: ...

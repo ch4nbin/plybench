@@ -1,15 +1,19 @@
 import argparse
 import json
 import random
-from collections import deque
+from collections import Counter, deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TextIO
 
 import chess
 
 from .chess_eval import load_tasks, verify_move
 from .model_policy import ModelPolicy
-from .policy import Inspection, Observation, Policy, PuzzleObservation, SCRIPTED_POLICIES
+from .policy import Inspection, Observation, Policy, PuzzleObservation
 
 
 @dataclass
@@ -34,11 +38,9 @@ def prepare_trial(tasks: list[dict[str, str]], seed: int) -> list[PuzzleSearch]:
 
 
 def run_trial(
-    tasks: list[dict[str, str]], seed: int, budget: int, policy: str | Policy, *, mate_in: int = 1
+    tasks: list[dict[str, str]], seed: int, budget: int, policy: Policy, *, mate_in: int = 1
 ) -> dict:
     puzzles = prepare_trial(tasks, seed)
-    if isinstance(policy, str):
-        policy = SCRIPTED_POLICIES[policy]
     inspections: list[Inspection] = []
     for call in range(budget):
         # Every task is solvable, so a sole remaining candidate needs no check.
@@ -95,57 +97,62 @@ def run_trial(
     }
 
 
+@contextmanager
+def trace_output(path: Path | None) -> Iterator[TextIO | None]:
+    if path is None:
+        yield None
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        with staged.open("w", encoding="utf-8") as output:
+            yield output
+        staged.replace(path)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Compare search allocation on forced-mate puzzles.")
+    parser = argparse.ArgumentParser(description="Evaluate language models on forced-mate puzzles.")
     parser.add_argument("--mate-in", choices=(1, 2), type=int, default=1)
     parser.add_argument("--tasks", type=Path, help="Load puzzle IDs and FEN positions from JSON.")
-    parser.add_argument("--model", help="Include this model alongside the scripted policies.")
+    parser.add_argument("--model", action="append", required=True, help="Model ID. Repeat to compare models.")
     parser.add_argument(
         "--endpoint", default="http://127.0.0.1:11434/v1/chat/completions",
         help="Chat completions URL for the model, defaulting to a local Ollama server.",
     )
-    parser.add_argument("--budgets", nargs="+", type=int, default=[0, 4, 8, 16, 32])
-    parser.add_argument("--trials", type=int, default=100)
+    parser.add_argument("--budgets", nargs="+", type=int, default=[4])
+    parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--trace", type=Path, help="Save one JSON record per trial and policy.")
     args = parser.parse_args()
     if args.trials < 1 or min(args.budgets) < 0:
         parser.error("trial count must be positive and budgets must be nonnegative")
+    if not all(model.strip() for model in args.model) or len(set(args.model)) != len(args.model):
+        parser.error("model IDs must be nonempty and unique")
 
     tasks = load_tasks(args.mate_in, args.tasks)
-    model = ModelPolicy(args.model, args.endpoint) if args.model else None
+    models = [ModelPolicy(name, args.endpoint) for name in args.model]
 
-    if args.trace:
-        args.trace.parent.mkdir(parents=True, exist_ok=True)
-    print(f"{len(tasks)} puzzles, {args.trials} paired trials per budget")
-    print("Budget  Even solve rate / calls  Adaptive solve rate / calls  Difference")
-    trace = []
-    for budget in args.budgets:
-        seeds = range(args.seed, args.seed + args.trials)
-        even = [run_trial(tasks, seed, budget, "even", mate_in=args.mate_in) for seed in seeds]
-        adaptive = [run_trial(tasks, seed, budget, "adaptive", mate_in=args.mate_in) for seed in seeds]
-        total_attempts = args.trials * len(tasks)
-        even_rate = sum(trial["solved"] for trial in even) / total_attempts
-        adaptive_rate = sum(trial["solved"] for trial in adaptive) / total_attempts
-        even_calls = sum(trial["calls_used"] for trial in even) / args.trials
-        adaptive_calls = sum(trial["calls_used"] for trial in adaptive) / args.trials
-        difference = 100 * (adaptive_rate - even_rate)
-        print(f"{budget:>6}  {even_rate:>6.1%} / {even_calls:<13.2f}"
-              f"{adaptive_rate:>6.1%} / {adaptive_calls:<17.2f}{difference:+.1f} pp")
-        runs = [even, adaptive]
-        if model:
-            model_runs = [run_trial(tasks, seed, budget, model, mate_in=args.mate_in) for seed in seeds]
-            model_rate = sum(trial["solved"] for trial in model_runs) / total_attempts
-            model_calls = sum(trial["calls_used"] for trial in model_runs) / args.trials
-            print(f"        {model.name}: {model_rate:.1%} solved / {model_calls:.2f} calls")
-            runs.append(model_runs)
-        if args.trace:
-            trace.extend(trial for group in zip(*runs) for trial in group)
-
-    if args.trace:
-        with args.trace.open("w", encoding="utf-8") as output:
-            for trial in trace:
-                output.write(json.dumps(trial) + "\n")
+    puzzles_label = "puzzle" if len(tasks) == 1 else "puzzles"
+    trials_label = "trial" if args.trials == 1 else "trials"
+    print(f"{len(tasks)} {puzzles_label}, {args.trials} {trials_label} per model and budget")
+    total_attempts = args.trials * len(tasks)
+    with trace_output(args.trace) as output:
+        for budget in args.budgets:
+            solved: Counter[str] = Counter()
+            calls: Counter[str] = Counter()
+            for seed in range(args.seed, args.seed + args.trials):
+                for model in models:
+                    trial = run_trial(tasks, seed, budget, model, mate_in=args.mate_in)
+                    solved[model.name] += trial["solved"]
+                    calls[model.name] += trial["calls_used"]
+                    if output is not None:
+                        output.write(json.dumps(trial) + "\n")
+            for model in models:
+                rate = solved[model.name] / total_attempts
+                average_calls = calls[model.name] / args.trials
+                print(f"Budget {budget} · {model.model}: {solved[model.name]}/{total_attempts} solved "
+                      f"({rate:.1%}), {average_calls:.2f} calls per trial")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,5 @@
 import argparse
 import json
-import random
-from collections import Counter
 from pathlib import Path
 
 import chess
@@ -56,12 +54,6 @@ def load_tasks(mate_in: int, path: Path | None = None) -> list[dict[str, str]]:
     return tasks
 
 
-def random_legal_move(observation: str, rng: random.Random) -> str:
-    board = chess.Board(observation)
-    moves = sorted(move.uci() for move in board.legal_moves)
-    return rng.choice(moves)
-
-
 def search_for_mate(observation: str, *, mate_in: int = 1) -> str:
     board = chess.Board(observation)
     for move in sorted(board.legal_moves, key=chess.Move.uci):
@@ -85,51 +77,13 @@ def verify_move(fen: str, action: str, *, mate_in: int = 1) -> tuple[str, str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run a forced-mate chess eval.")
-    parser.add_argument("--agent", choices=("random", "search", "both"), default="both")
+    parser = argparse.ArgumentParser(description="Validate the positions in a forced-mate puzzle suite.")
     parser.add_argument("--mate-in", choices=(1, 2), type=int, default=1)
     parser.add_argument("--tasks", type=Path, help="Load puzzle IDs and FEN positions from JSON.")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--trace", type=Path, help="Save one JSON record per attempt.")
     args = parser.parse_args()
 
     positions = load_tasks(args.mate_in, args.tasks)
-
-    rng = random.Random(args.seed)
-    agents = {
-        "random": lambda fen: random_legal_move(fen, rng),
-        "search": lambda fen: search_for_mate(fen, mate_in=args.mate_in),
-    }
-    selected = agents if args.agent == "both" else {args.agent: agents[args.agent]}
-    trace = []
-    for name, policy in selected.items():
-        outcomes = Counter()
-        for task in positions:
-            fen = task["fen"]
-            action = policy(fen)
-            status, final_fen = verify_move(fen, action, mate_in=args.mate_in)
-            outcomes[status] += 1
-            trace.append({
-                "task_id": task["id"],
-                "agent": name,
-                "seed": args.seed,
-                "mate_in": args.mate_in,
-                "observation": fen,
-                "action": action,
-                "final_fen": final_fen,
-                "status": status,
-            })
-        solved = outcomes["solved"]
-        total = len(positions)
-        print(f"{name}: {solved}/{total} solved ({solved / total:.0%})")
-        for status, count in sorted(outcomes.items()):
-            print(f"  {status}: {count}")
-
-    if args.trace:
-        args.trace.parent.mkdir(parents=True, exist_ok=True)
-        with args.trace.open("w", encoding="utf-8") as output:
-            for record in trace:
-                output.write(json.dumps(record) + "\n")
+    print(f"Validated {len(positions)} mate-in-{args.mate_in} puzzles.")
 
 
 if __name__ == "__main__":

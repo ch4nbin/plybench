@@ -2,7 +2,7 @@
 
 PlyBench is a chess benchmark for agents that decide how to spend a shared search budget. It compares scripted and language-model policies on mate-in-one and mate-in-two puzzles.
 
-![A chessboard showing a pawn advance from c7 to c8 and promote to a queen for checkmate.](docs/media/plybench-replay.gif)
+![Two looping mate-in-two replays with brief move notes, ending in rook and bishop checkmates.](docs/media/plybench-replay.gif)
 
 ## Run locally
 

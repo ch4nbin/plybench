@@ -1,0 +1,5 @@
+[
+  {"id": "queen-corner-net", "fen": "k7/8/8/2K4Q/8/8/8/8 w - - 0 1"},
+  {"id": "rook-and-pawns", "fen": "k7/2K4R/8/6p1/8/p7/8/8 w - - 0 1"},
+  {"id": "bishop-rook-net", "fen": "8/8/8/8/8/k2Pb3/1r6/K7 b - - 0 1"}
+]
